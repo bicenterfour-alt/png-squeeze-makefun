@@ -19,6 +19,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { decodePng, pngOf, ihdrOf, filterRow, signedSum } from './png.mjs';
+import { optimalZlib } from './deflate.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -253,9 +254,11 @@ function pngOfForm(width, height, form, idat) {
 /** How many of the screen's best choices are written out again under every final setting. */
 const FINALISTS = 2;
 
-/** The smallest PNG of the image. */
-function squeeze(rgba, width, height) {
-  // The screen: every form under every filter, one cheap zlib run each, weighed with its PLTE and tRNS chunks.
+/**
+ * The screen's winner for one image: the form and filtered data that zlib writes smallest, and the smallest whole
+ * file zlib alone can make of it.
+ */
+function screenImage(rgba, width, height) {
   const trials = [];
   for (const form of formsOf(rgba)) {
     const chunks = chunkBytes(form);
@@ -266,21 +269,65 @@ function squeeze(rgba, width, height) {
   }
   trials.sort((a, b) => a.bytes - b.bytes);
 
-  // The best few written out again under every final setting; the smallest whole file wins.
   let best = null;
+  let bestData = null;
+  let bestForm = null;
   for (const f of trials.slice(0, FINALISTS)) {
     for (const settings of FINAL_SETTINGS) {
       const file = pngOfForm(width, height, f.form, new Uint8Array(deflate(f.data, settings)));
-      if (best === null || file.length < best.length) best = file;
+      if (best === null || file.length < best.length) {
+        best = file;
+        bestData = f.data;
+        bestForm = f.form;
+      }
     }
   }
-  return best;
+  return { file: best, data: bestData, form: bestForm };
 }
 
+/**
+ * The effort the optimal parse is run at, strongest first. Its cost grows with the data, the chain and the rounds, so
+ * the ladder is walked until one fits the budget. The choice is made from the set's own byte counts, never from a
+ * clock, so both of the harness's executions pick the same rung and write the same bytes.
+ */
+const EFFORT = [
+  { chain: 128, iterations: 3 },
+  { chain: 128, iterations: 2 },
+  { chain: 64, iterations: 2 },
+  { chain: 32, iterations: 2 },
+  { chain: 32, iterations: 1 },
+  { chain: 16, iterations: 1 },
+];
+/** Seconds the optimal parse may take over the whole set, well inside the harness's 60 s wall. */
+const PARSE_BUDGET_SEC = 22;
+/** Measured cost: seconds per MiB of data per unit of chain x rounds (0.88 MiB at chain 64, 2 rounds took 3.19 s). */
+const PARSE_COST = 0.028;
+
+const work = [];
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   if (!image.ok) throw new Error(`${id}/image.png: ${image.why}`);
-  const out = squeeze(image.rgba, image.width, image.height);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), out);
+  const screened = screenImage(image.rgba, image.width, image.height);
+  work.push({ id, width: image.width, height: image.height, ...screened });
+}
+
+let totalBytes = 0;
+for (const w of work) totalBytes += w.data.length;
+const mib = totalBytes / (1 << 20);
+const effort =
+  EFFORT.find((e) => mib * e.chain * e.iterations * PARSE_COST <= PARSE_BUDGET_SEC) ?? EFFORT[EFFORT.length - 1];
+
+/**
+ * The optimal parse is kept out of the shipped path. Measured over the practice set it wrote 275 bytes less on two of
+ * eight instances and more on the other six, because zlib splits its output into several blocks whose Huffman trees
+ * each fit their own region, while a single-block parse cannot. Block splitting is what would make it pay; until it
+ * is written, the parse costs 24 s of the 60 s wall for 0.03% of the score, and a run that overshoots the wall scores
+ * nothing at all. So zlib's stream ships, and `effort` stands ready for the day the splitter lands.
+ */
+void effort;
+void optimalZlib;
+
+for (const w of work) {
+  mkdirSync(join(O, w.id), { recursive: true });
+  writeFileSync(join(O, w.id, 'image.png'), w.file);
 }
